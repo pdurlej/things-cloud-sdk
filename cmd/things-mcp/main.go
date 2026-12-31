@@ -5,20 +5,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
-	"math/big"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	thingscloud "github.com/pdurlej/things-cloud-sdk"
-	"github.com/pdurlej/things-cloud-sdk/internal/config"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloud"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloudid"
+	"github.com/pdurlej/things-cloud-sdk/internal/tasks"
 	memory "github.com/pdurlej/things-cloud-sdk/state/memory"
 )
 
 const protocolVersion = "2025-06-18"
-const serverVersion = "0.2.4"
+const serverVersion = "0.2.5-dev"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -58,8 +58,8 @@ type toolDefinition struct {
 }
 
 type mcpServer struct {
-	client  *thingscloud.Client
-	history *thingscloud.History
+	snapshot cloud.Snapshot
+	history  *thingscloud.History
 }
 
 func main() {
@@ -451,29 +451,14 @@ func decodeArgs(raw json.RawMessage, out any) error {
 }
 
 func (s *mcpServer) ensureCloud() error {
-	if s.client != nil && s.history != nil {
+	if s.history != nil {
 		return nil
 	}
-	cfg, err := config.Load()
+	h, err := cloud.Connect()
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return err
 	}
-	if cfg.Username == "" || cfg.Password == "" {
-		return fmt.Errorf("THINGS_USERNAME/THINGS_PASSWORD or config username/password are required")
-	}
-	client := thingscloud.New(thingscloud.APIEndpoint, cfg.Username, cfg.Password)
-	if os.Getenv("THINGS_DEBUG") != "" {
-		client.Debug = true
-	}
-	if _, err := client.Verify(); err != nil {
-		return fmt.Errorf("login: %w", err)
-	}
-	history, err := client.OwnHistory()
-	if err != nil {
-		return fmt.Errorf("get history: %w", err)
-	}
-	s.client = client
-	s.history = history
+	s.history = h
 	return nil
 }
 
@@ -481,22 +466,11 @@ func (s *mcpServer) loadState() (*memory.State, error) {
 	if err := s.ensureCloud(); err != nil {
 		return nil, err
 	}
-	state := memory.NewState()
-	startIndex := 0
-	for {
-		items, hasMore, err := s.history.Items(thingscloud.ItemsOptions{StartIndex: startIndex})
-		if err != nil {
-			return nil, fmt.Errorf("fetch items: %w", err)
-		}
-		if err := state.Update(items...); err != nil {
-			return nil, fmt.Errorf("update state: %w", err)
-		}
-		startIndex = s.history.LoadedServerIndex
-		if !hasMore {
-			break
-		}
+	if _, err := s.snapshot.Refresh(s.history); err != nil {
+		s.history = nil
+		return nil, err
 	}
-	return state, nil
+	return s.snapshot.State, nil
 }
 
 type simpleTask struct {
@@ -516,36 +490,17 @@ func (s *mcpServer) listTasks(view, query string, limit int) (toolResult, error)
 	if view == "" {
 		view = "all"
 	}
-	query = strings.ToLower(strings.TrimSpace(query))
-	now := time.Now().UTC()
-	tomorrowStart := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
-
-	var tasks []simpleTask
-	for _, task := range state.Tasks {
-		if task.InTrash || task.Status == thingscloud.TaskStatusCompleted || task.Type == thingscloud.TaskTypeProject {
-			continue
-		}
-		if !matchesView(task, view, now, tomorrowStart) {
-			continue
-		}
-		if query != "" && !strings.Contains(strings.ToLower(task.Title), query) && !strings.Contains(strings.ToLower(task.Note), query) {
-			continue
-		}
-		tasks = append(tasks, toSimpleTask(task, now, tomorrowStart))
+	now := time.Now()
+	matches := state.Active(view, query, now)
+	if limit > 0 && limit < len(matches) {
+		matches = matches[:limit]
 	}
-	sort.Slice(tasks, func(i, j int) bool {
-		if tasks[i].ScheduledDate != nil && tasks[j].ScheduledDate != nil && *tasks[i].ScheduledDate != *tasks[j].ScheduledDate {
-			return *tasks[i].ScheduledDate < *tasks[j].ScheduledDate
-		}
-		if tasks[i].Title != tasks[j].Title {
-			return tasks[i].Title < tasks[j].Title
-		}
-		return tasks[i].UUID < tasks[j].UUID
-	})
-	if limit > 0 && limit < len(tasks) {
-		tasks = tasks[:limit]
+	out := make([]simpleTask, len(matches))
+	tomorrow := tasks.Tomorrow(now)
+	for i, t := range matches {
+		out[i] = toSimpleTask(t, tomorrow)
 	}
-	return toolJSON(tasks), nil
+	return toolJSON(out), nil
 }
 
 type simpleProject struct {
@@ -637,31 +592,12 @@ func (s *mcpServer) listTags(limit int) (toolResult, error) {
 	return toolJSON(tags), nil
 }
 
-func matchesView(task *thingscloud.Task, view string, now, tomorrowStart time.Time) bool {
-	switch view {
-	case "all":
-		return true
-	case "today":
-		return task.Schedule == thingscloud.TaskScheduleAnytime && task.ScheduledDate != nil && sameDay(*task.ScheduledDate, now)
-	case "inbox":
-		return task.Schedule == thingscloud.TaskScheduleInbox
-	case "anytime":
-		return task.Schedule == thingscloud.TaskScheduleAnytime && task.ScheduledDate == nil
-	case "someday":
-		return task.Schedule == thingscloud.TaskScheduleSomeday && task.ScheduledDate == nil
-	case "upcoming":
-		return task.Schedule == thingscloud.TaskScheduleSomeday && task.ScheduledDate != nil && !task.ScheduledDate.Before(tomorrowStart)
-	default:
-		return false
-	}
-}
-
-func toSimpleTask(task *thingscloud.Task, now, tomorrowStart time.Time) simpleTask {
+func toSimpleTask(task *thingscloud.Task, tomorrowStart time.Time) simpleTask {
 	out := simpleTask{
 		UUID:   task.UUID,
 		Title:  task.Title,
 		Status: taskStatus(task),
-		View:   taskView(task, now, tomorrowStart),
+		View:   tasks.View(task, tomorrowStart),
 	}
 	if task.ScheduledDate != nil {
 		s := task.ScheduledDate.Format("2006-01-02")
@@ -688,29 +624,6 @@ func taskStatus(task *thingscloud.Task) string {
 	}
 }
 
-func taskView(task *thingscloud.Task, now, tomorrowStart time.Time) string {
-	switch {
-	case task.Schedule == thingscloud.TaskScheduleInbox:
-		return "inbox"
-	case task.Schedule == thingscloud.TaskScheduleAnytime && task.ScheduledDate != nil && sameDay(*task.ScheduledDate, now):
-		return "today"
-	case task.Schedule == thingscloud.TaskScheduleAnytime:
-		return "anytime"
-	case task.Schedule == thingscloud.TaskScheduleSomeday && task.ScheduledDate != nil && !task.ScheduledDate.Before(tomorrowStart):
-		return "upcoming"
-	case task.Schedule == thingscloud.TaskScheduleSomeday:
-		return "someday"
-	default:
-		return "unknown"
-	}
-}
-
-func sameDay(a, b time.Time) bool {
-	ay, am, ad := a.Date()
-	by, bm, bd := b.Date()
-	return ay == by && am == bm && ad == bd
-}
-
 func (s *mcpServer) createTask(title, note, when string, dryRun bool) (toolResult, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
@@ -719,7 +632,7 @@ func (s *mcpServer) createTask(title, note, when string, dryRun bool) (toolResul
 	if when == "" {
 		when = "inbox"
 	}
-	taskUUID := generateUUID()
+	taskUUID := cloudid.New()
 	payload, err := newTaskCreatePayload(title, note, when)
 	if err != nil {
 		return toolResult{}, err
@@ -836,7 +749,7 @@ func (s *mcpServer) addChecklist(taskUUID string, titles []string, dryRun bool) 
 			Lt: false,
 			Xx: wireExtension{Sn: map[string]any{}, TypeTag: "oo"},
 		}
-		envelopes = append(envelopes, writeEnvelope{id: generateUUID(), action: 0, kind: "ChecklistItem3", payload: payload})
+		envelopes = append(envelopes, writeEnvelope{id: cloudid.New(), action: 0, kind: "ChecklistItem3", payload: payload})
 	}
 	if len(envelopes) == 0 {
 		return toolResult{}, fmt.Errorf("at least one checklist item is required")
@@ -1050,21 +963,4 @@ func nowTs() float64 {
 func todayMidnightUTC() int64 {
 	now := time.Now()
 	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Unix()
-}
-
-func generateUUID() string {
-	u := uuid.New()
-	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-	n := new(big.Int).SetBytes(u[:])
-	base := big.NewInt(58)
-	mod := new(big.Int)
-	var encoded []byte
-	for n.Sign() > 0 {
-		n.DivMod(n, base, mod)
-		encoded = append(encoded, alphabet[mod.Int64()])
-	}
-	for i, j := 0, len(encoded)-1; i < j; i, j = i+1, j-1 {
-		encoded[i], encoded[j] = encoded[j], encoded[i]
-	}
-	return string(encoded)
 }

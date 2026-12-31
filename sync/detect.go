@@ -4,6 +4,7 @@ import (
 	"time"
 
 	things "github.com/pdurlej/things-cloud-sdk"
+	"github.com/pdurlej/things-cloud-sdk/internal/tasks"
 )
 
 // detectTaskChanges compares old and new task state and returns semantic changes
@@ -135,29 +136,19 @@ func taskLocation(t *things.Task) TaskLocation {
 	if t == nil {
 		return LocationUnknown
 	}
-	switch t.Schedule {
-	case things.TaskScheduleInbox:
+	switch tasks.View(t, tasks.Tomorrow(time.Now())) {
+	case "inbox":
 		return LocationInbox
-	case things.TaskScheduleAnytime:
-		if t.ScheduledDate != nil && isToday(t.ScheduledDate) {
-			return LocationToday
-		}
+	case "today":
+		return LocationToday
+	case "anytime":
 		return LocationAnytime
-	case things.TaskScheduleSomeday:
-		if t.ScheduledDate != nil && t.ScheduledDate.After(time.Now()) {
-			return LocationUpcoming
-		}
+	case "someday":
 		return LocationSomeday
+	case "upcoming":
+		return LocationUpcoming
 	}
 	return LocationUnknown
-}
-
-func isToday(t *time.Time) bool {
-	if t == nil {
-		return false
-	}
-	now := time.Now()
-	return t.Year() == now.Year() && t.YearDay() == now.YearDay()
 }
 
 func timeEqual(a, b *time.Time) bool {

@@ -4,11 +4,13 @@ package sync
 
 import (
 	"database/sql"
+	"errors"
 	"strings"
 	"sync"
 	"time"
 
 	things "github.com/pdurlej/things-cloud-sdk"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloudid"
 	_ "modernc.org/sqlite"
 )
 
@@ -31,6 +33,7 @@ type Syncer struct {
 	client  *things.Client
 	history *things.History
 	syncMu  sync.Mutex
+	logFrom int // previous cursor during a projection rebuild
 }
 
 type syncOptions struct {
@@ -131,22 +134,38 @@ func (s *Syncer) syncWithOptions(opts syncOptions) ([]Change, error) {
 		}
 	}
 
-	// If history changed (shouldn't happen normally), start fresh
-	if storedHistoryID != "" && storedHistoryID != s.history.ID {
-		startIndex = 0
+	var rebuild bool
+	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM sync_state WHERE needs_replay=1)").Scan(&rebuild); err != nil {
+		return nil, err
 	}
-
+	if storedHistoryID != "" && storedHistoryID != s.history.ID {
+		return nil, errors.New("stored history differs from the active history")
+	}
 	if !opts.skipServerIndexCheck {
-		// Pre-check: Get latest server index to avoid out-of-bounds requests
-		// A 500 error occurs when start-index > server's current-item-index
 		serverIndex, err := s.getServerIndex()
 		if err != nil {
 			return nil, err
 		}
-
-		// If our cursor is already at or beyond the server's index, nothing to fetch
-		if startIndex >= serverIndex {
+		if startIndex > serverIndex {
+			return nil, errors.New("server cursor is behind local history")
+		}
+		if startIndex == serverIndex && !rebuild {
 			return nil, nil
+		}
+	}
+
+	// Commit the projection, change log and cursor together, even across pages.
+	tx, err := s.rawDB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	batch := &Syncer{db: tx, history: s.history, client: s.client}
+	if rebuild {
+		batch.logFrom, startIndex = startIndex, 0
+		if _, err = tx.Exec(`DELETE FROM task_tags; DELETE FROM area_tags; DELETE FROM checklist_items;
+   DELETE FROM tasks; DELETE FROM areas; DELETE FROM tags;`); err != nil {
+			return nil, err
 		}
 	}
 
@@ -173,13 +192,16 @@ func (s *Syncer) syncWithOptions(opts syncOptions) ([]Change, error) {
 			return nil, fetchErr
 		}
 
+		if s.history.LoadedServerIndex > s.history.LatestServerIndex || s.history.LatestServerIndex < batch.logFrom {
+			return nil, errors.New("server cursor is behind local history")
+		}
 		// No items returned means we're caught up
 		if len(items) == 0 {
 			break
 		}
 
 		// Process each item
-		changes, err := s.processItems(items, startIndex)
+		changes, err := batch.processItems(items, startIndex)
 		if err != nil {
 			return nil, err
 		}
@@ -192,10 +214,13 @@ func (s *Syncer) syncWithOptions(opts syncOptions) ([]Change, error) {
 	}
 
 	// Save sync state
-	if err := s.saveSyncState(s.history.ID, s.history.LatestServerIndex); err != nil {
+	if err := batch.saveSyncState(s.history.ID, s.history.LatestServerIndex); err != nil {
 		return nil, err
 	}
 
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return allChanges, nil
 }
 
@@ -207,63 +232,47 @@ func (s *Syncer) LastSyncedIndex() int {
 
 // ChangesSince returns changes that occurred after the given timestamp
 func (s *Syncer) ChangesSince(timestamp time.Time) ([]Change, error) {
-	rows, err := s.db.Query(`
-		SELECT id, server_index, synced_at, change_type, entity_type, entity_uuid, payload
-		FROM change_log
-		WHERE synced_at > ?
-		ORDER BY id
-	`, timestamp.Unix())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	return s.scanChangeLog(rows)
+	return s.queryChanges("synced_at > ?", timestamp.Unix())
 }
 
-// ChangesSinceIndex returns changes that occurred after the given server index
+// ChangesSinceIndex returns changes that occurred after the given server index.
 func (s *Syncer) ChangesSinceIndex(serverIndex int) ([]Change, error) {
+	return s.queryChanges("server_index > ?", serverIndex)
+}
+
+// Use the original key too for reads before an upgraded database first syncs.
+const entityFilter = `entity_uuid IN (SELECT ?1 UNION ALL SELECT ?2 UNION ALL
+ SELECT old_id FROM legacy_ids WHERE current_id = ?2)`
+
+// ChangesForEntity accepts both pre-migration UUIDs and current identifiers.
+func (s *Syncer) ChangesForEntity(id string) ([]Change, error) {
+	return s.queryChanges(entityFilter, id, cloudid.Canonical(id))
+}
+
+// TaskMoveCount counts reschedules without loading every historical task and tag.
+func (s *Syncer) TaskMoveCount(id string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT count(*) FROM change_log WHERE entity_type='Task'
+  AND change_type GLOB 'TaskMovedTo*' AND `+entityFilter, id, cloudid.Canonical(id)).Scan(&count)
+	return count, err
+}
+
+func (s *Syncer) queryChanges(where string, args ...any) ([]Change, error) {
 	rows, err := s.db.Query(`
-		SELECT id, server_index, synced_at, change_type, entity_type, entity_uuid, payload
-		FROM change_log
-		WHERE server_index > ?
-		ORDER BY id
-	`, serverIndex)
+  SELECT server_index, synced_at, change_type, entity_type, COALESCE(current_id,entity_uuid), payload
+  FROM change_log LEFT JOIN legacy_ids ON old_id = entity_uuid
+  WHERE `+where+" ORDER BY id", args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	return s.scanChangeLog(rows)
-}
-
-// ChangesForEntity returns all changes for a specific entity
-func (s *Syncer) ChangesForEntity(entityUUID string) ([]Change, error) {
-	rows, err := s.db.Query(`
-		SELECT id, server_index, synced_at, change_type, entity_type, entity_uuid, payload
-		FROM change_log
-		WHERE entity_uuid = ?
-		ORDER BY id
-	`, entityUUID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	return s.scanChangeLog(rows)
-}
-
-func (s *Syncer) scanChangeLog(rows *sql.Rows) ([]Change, error) {
 	var changes []Change
-
 	for rows.Next() {
-		var id int
 		var serverIndex int
 		var syncedAt int64
 		var changeType, entityType, entityUUID string
 		var payload sql.NullString
-
-		if err := rows.Scan(&id, &serverIndex, &syncedAt, &changeType, &entityType, &entityUUID, &payload); err != nil {
+		if err := rows.Scan(&serverIndex, &syncedAt, &changeType, &entityType, &entityUUID, &payload); err != nil {
 			return nil, err
 		}
 
@@ -272,12 +281,7 @@ func (s *Syncer) scanChangeLog(rows *sql.Rows) ([]Change, error) {
 			timestamp:   time.Unix(syncedAt, 0),
 		}
 
-		var rawPayload string
-		if payload.Valid {
-			rawPayload = payload.String
-		}
-
-		change, err := s.rehydrateLoggedChange(base, changeType, entityType, entityUUID, rawPayload)
+		change, err := s.rehydrateLoggedChange(base, changeType, entityType, entityUUID, payload.String)
 		if err != nil {
 			return nil, err
 		}

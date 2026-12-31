@@ -526,7 +526,7 @@ func TestCLIStateCacheNormalizesEmptyState(t *testing.T) {
 
 func testStateForListFilters() *memory.State {
 	state := memory.NewState()
-	today := time.Now().UTC()
+	today := time.Unix(todayMidnightUTC(), 0).UTC()
 	tomorrow := today.Add(24 * time.Hour)
 
 	state.Areas["area-1"] = &thingscloud.Area{UUID: "area-1", Title: "Work"}
@@ -631,6 +631,23 @@ func TestListTasksLocationFilters(t *testing.T) {
 	}
 }
 
+func TestTodayCarriedOverAndOrdered(t *testing.T) {
+	state := memory.NewState()
+	yesterday := time.Unix(todayMidnightUTC()-86400, 0).UTC()
+	for _, id := range []string{"later", "earlier", "heading", "project", "cancelled", "closed", "trash", "deferred", "inbox"} {
+		state.Tasks[id] = &thingscloud.Task{UUID: id, Title: id, Schedule: 1, ScheduledDate: &yesterday}
+	}
+	state.Tasks["heading"].Type = 2
+	state.Tasks["project"].Type = 1
+	state.Tasks["cancelled"].Status = 2
+	state.Tasks["closed"].Status = 3
+	state.Tasks["trash"].InTrash = true
+	state.Tasks["deferred"].Schedule = 2
+	state.Tasks["inbox"].Schedule = 0
+	state.Tasks["later"].TodayIndex = -1
+	requireUUIDs(t, listTasks(state, map[string]string{"today": "true"}), "later", "earlier")
+}
+
 func TestListTasksSearchAndContainerFilters(t *testing.T) {
 	state := testStateForListFilters()
 
@@ -638,6 +655,22 @@ func TestListTasksSearchAndContainerFilters(t *testing.T) {
 	requireUUIDs(t, listTasks(state, map[string]string{"search": "project"}), "project-task-1")
 	requireUUIDs(t, listTasks(state, map[string]string{"area": "Work"}), "area-task-1")
 	requireUUIDs(t, listTasks(state, map[string]string{"project": "Project Alpha"}), "project-task-1")
+}
+
+func TestReadViews(t *testing.T) {
+	state := testStateForListFilters()
+	views, err := readViews(state, "today,inbox,completed", map[string]string{"since": "2026-01-01", "completed-limit": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireUUIDs(t, views["today"].([]TaskOutput), "today-1")
+	requireUUIDs(t, views["inbox"].([]TaskOutput), "inbox-1")
+	if b, err := json.Marshal(views["completed"]); err != nil || string(b) != "[]" {
+		t.Fatalf("no completion evidence: %s %v", b, err)
+	}
+	if _, err := readViews(state, "today,invalid", nil); err == nil {
+		t.Fatal("invalid view accepted")
+	}
 }
 
 func TestCompletedTasksIncludeCompletionEvidenceAndMetadata(t *testing.T) {
@@ -672,6 +705,25 @@ func TestCompletedTasksIncludeCompletionEvidenceAndMetadata(t *testing.T) {
 	}
 }
 
+func TestCompletedLimitSkipsTrashedEvidence(t *testing.T) {
+	state := testStateForListFilters()
+	at := time.Date(2026, 5, 20, 12, 0, 0, 0, time.UTC)
+	later := at.Add(time.Hour)
+	state.Tasks["completed-1"].CompletionDate = &at
+	state.Tasks["trashed-1"].CompletionDate = &later
+	state.Tasks["trashed-1"].Status = thingscloud.TaskStatusCompleted
+	views, err := readViews(state, "completed,logbook", map[string]string{"since": "2026-05-20", "completed-limit": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, result := range views {
+		got := result.([]CompletedTaskOutput)
+		if len(got) != 1 || got[0].UUID != "completed-1" || got[0].Status != "completed" {
+			t.Fatalf("%s: wrong completion evidence: %#v", name, got)
+		}
+	}
+}
+
 func TestCompletedTasksSinceFiltersByCompletionTime(t *testing.T) {
 	state := testStateForListFilters()
 	completedAt := time.Date(2026, 5, 19, 12, 0, 0, 0, time.UTC)
@@ -680,5 +732,17 @@ func TestCompletedTasksSinceFiltersByCompletionTime(t *testing.T) {
 	got := completedTasks(state, map[string]string{"since": "2026-05-20T00:00:00Z"})
 	if len(got) != 0 {
 		t.Fatalf("len(completed) = %d, want 0: %#v", len(got), got)
+	}
+}
+
+func TestDiscardUnsupportedOrMissingProjection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.json")
+	for _, body := range []string{`{"version":1,"serverIndex":10,"state":{}}`, `{"version":2,"serverIndex":10}`} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := loadCLIStateCache(path); err != nil || got != nil {
+			t.Fatalf("invalid cache returned %+v, %v", got, err)
+		}
 	}
 }

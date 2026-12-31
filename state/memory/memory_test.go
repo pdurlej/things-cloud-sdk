@@ -11,6 +11,38 @@ func stringVal(str string) *string {
 	return &str
 }
 
+func TestTaskHistoryClearsDatesOnlyWhenPresent(t *testing.T) {
+	s := NewState()
+	apply := func(kind things.ItemKind, action things.ItemAction, payload string) {
+		t.Helper()
+		if err := s.Update(things.Item{UUID: "task", Kind: kind, Action: action, P: json.RawMessage(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply("Task2", 0, `{"st":1,"sr":172800,"dd":259200,"sp":86400,"ato":300,"tt":"Old","pr":["parent"],"tg":["tag"]}`)
+	if s.Tasks["task"] == nil {
+		t.Fatal("lost Task2 create")
+	}
+	apply("Task6", 1, `{"tt":"Updated","tir":86400}`)
+	old := s.Tasks["task"]
+	if old.ScheduledDate == nil || old.ScheduledDate.Unix() != 172800 || old.DeadlineDate == nil {
+		t.Fatal("omitted start or deadline was overwritten")
+	}
+	apply("Task7", 1, `{"sr":null,"dd":null,"sp":null,"ato":null,"pr":[],"tg":[],"ti":8}`)
+	got := s.Tasks["task"]
+	if got.ScheduledDate != nil || got.CompletionDate != nil || got.DeadlineDate != nil || got.AlarmTimeOffset != nil ||
+		got.Title != "Updated" || got.TodayIndex != 8 || len(got.ParentTaskIDs)+len(got.TagIDs) != 0 {
+		t.Fatalf("incorrect patch: %+v", got)
+	}
+	if old.ScheduledDate == nil || len(old.ParentTaskIDs) != 1 {
+		t.Fatal("mutated previous state")
+	}
+	apply("Task7", 2, "")
+	if s.Tasks["task"] != nil {
+		t.Fatal("ignored deletion without payload")
+	}
+}
+
 var newAreaPayload = `{
   "tt": "New Area"
 }`

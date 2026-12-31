@@ -7,94 +7,62 @@ import (
 	things "github.com/pdurlej/things-cloud-sdk"
 )
 
-// getTask retrieves a task by UUID from the database.
-// Returns nil, nil if the task is not found.
+func unix(t *time.Time) any {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return t.Unix()
+}
+
+func asTime(n *int64) *time.Time {
+	if n == nil {
+		return nil
+	}
+	d := time.Unix(*n, 0).UTC()
+	return &d
+}
+
+func firstID(ids []string) any {
+	if len(ids) == 0 || ids[0] == "" {
+		return nil
+	}
+	return ids[0]
+}
+
+func ids(id sql.NullString) []string {
+	if id.String == "" {
+		return nil
+	}
+	return []string{id.String}
+}
+
+// getTask also retrieves soft-deleted objects for change history.
 func (s *Syncer) getTask(uuid string) (*things.Task, error) {
 	row := s.db.QueryRow(`
-		SELECT
-			uuid, type, title, note, status, schedule,
-			scheduled_date, deadline_date, completion_date, creation_date, modification_date,
-			"index", today_index, in_trash, area_uuid, project_uuid, heading_uuid,
-			alarm_time_offset, recurrence_rule, deleted
-		FROM tasks
-		WHERE uuid = ?
-	`, uuid)
-
-	var (
-		t                things.Task
-		taskType         int
-		status           int
-		schedule         int
-		scheduledDate    sql.NullInt64
-		deadlineDate     sql.NullInt64
-		completionDate   sql.NullInt64
-		creationDate     sql.NullInt64
-		modificationDate sql.NullInt64
-		inTrash          int
-		areaUUID         sql.NullString
-		projectUUID      sql.NullString
-		headingUUID      sql.NullString
-		alarmTimeOffset  sql.NullInt64
-		recurrenceRule   sql.NullString
-		deleted          int
-	)
-
-	err := row.Scan(
-		&t.UUID, &taskType, &t.Title, &t.Note, &status, &schedule,
-		&scheduledDate, &deadlineDate, &completionDate, &creationDate, &modificationDate,
-		&t.Index, &t.TodayIndex, &inTrash, &areaUUID, &projectUUID, &headingUUID,
-		&alarmTimeOffset, &recurrenceRule, &deleted,
-	)
+  SELECT uuid, type, title, note, status, schedule, scheduled_date, deadline_date,
+   completion_date, creation_date, modification_date, "index", today_index, in_trash,
+   area_uuid, project_uuid, heading_uuid, alarm_time_offset, start_bucket, today_reference_date
+  FROM tasks WHERE uuid = ?
+ `, uuid)
+	var t things.Task
+	var scheduled, deadline, completed, created, modified, reference *int64
+	var area, project, heading sql.NullString
+	err := row.Scan(&t.UUID, &t.Type, &t.Title, &t.Note, &t.Status, &t.Schedule,
+		&scheduled, &deadline, &completed, &created, &modified, &t.Index, &t.TodayIndex,
+		&t.InTrash, &area, &project, &heading, &t.AlarmTimeOffset, &t.StartBucket, &reference)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-
-	// Convert types
-	t.Type = things.TaskType(taskType)
-	t.Status = things.TaskStatus(status)
-	t.Schedule = things.TaskSchedule(schedule)
-	t.InTrash = inTrash == 1
-
-	// Convert nullable timestamps
-	if scheduledDate.Valid {
-		ts := time.Unix(scheduledDate.Int64, 0).UTC()
-		t.ScheduledDate = &ts
+	if created != nil {
+		t.CreationDate = time.Unix(*created, 0).UTC()
 	}
-	if deadlineDate.Valid {
-		ts := time.Unix(deadlineDate.Int64, 0).UTC()
-		t.DeadlineDate = &ts
-	}
-	if completionDate.Valid {
-		ts := time.Unix(completionDate.Int64, 0).UTC()
-		t.CompletionDate = &ts
-	}
-	if creationDate.Valid {
-		t.CreationDate = time.Unix(creationDate.Int64, 0).UTC()
-	}
-	if modificationDate.Valid {
-		ts := time.Unix(modificationDate.Int64, 0).UTC()
-		t.ModificationDate = &ts
-	}
-
-	// Convert nullable foreign keys to slices
-	if areaUUID.Valid && areaUUID.String != "" {
-		t.AreaIDs = []string{areaUUID.String}
-	}
-	if projectUUID.Valid && projectUUID.String != "" {
-		t.ParentTaskIDs = []string{projectUUID.String}
-	}
-	if headingUUID.Valid && headingUUID.String != "" {
-		t.ActionGroupIDs = []string{headingUUID.String}
-	}
-
-	// Convert nullable alarm time offset
-	if alarmTimeOffset.Valid {
-		offset := int(alarmTimeOffset.Int64)
-		t.AlarmTimeOffset = &offset
-	}
+	t.ScheduledDate, t.DeadlineDate = asTime(scheduled), asTime(deadline)
+	t.CompletionDate, t.ModificationDate = asTime(completed), asTime(modified)
+	t.TodayIndexReferenceDate = asTime(reference)
+	t.AreaIDs, t.ParentTaskIDs, t.ActionGroupIDs = ids(area), ids(project), ids(heading)
 
 	// Load tags from junction table
 	rows, err := s.db.Query(`SELECT tag_uuid FROM task_tags WHERE task_uuid = ?`, uuid)
@@ -119,64 +87,16 @@ func (s *Syncer) getTask(uuid string) (*things.Task, error) {
 
 // saveTask inserts or updates a task in the database.
 func (s *Syncer) saveTask(t *things.Task) error {
-	// Convert nullable timestamps to Unix integers
-	var scheduledDate, deadlineDate, completionDate, creationDate, modificationDate sql.NullInt64
-
-	if t.ScheduledDate != nil {
-		scheduledDate = sql.NullInt64{Int64: t.ScheduledDate.Unix(), Valid: true}
-	}
-	if t.DeadlineDate != nil {
-		deadlineDate = sql.NullInt64{Int64: t.DeadlineDate.Unix(), Valid: true}
-	}
-	if t.CompletionDate != nil {
-		completionDate = sql.NullInt64{Int64: t.CompletionDate.Unix(), Valid: true}
-	}
-	if !t.CreationDate.IsZero() {
-		creationDate = sql.NullInt64{Int64: t.CreationDate.Unix(), Valid: true}
-	}
-	if t.ModificationDate != nil {
-		modificationDate = sql.NullInt64{Int64: t.ModificationDate.Unix(), Valid: true}
-	}
-
-	// Convert foreign key slices to single values
-	var areaUUID, projectUUID, headingUUID sql.NullString
-
-	if len(t.AreaIDs) > 0 && t.AreaIDs[0] != "" {
-		areaUUID = sql.NullString{String: t.AreaIDs[0], Valid: true}
-	}
-	if len(t.ParentTaskIDs) > 0 && t.ParentTaskIDs[0] != "" {
-		projectUUID = sql.NullString{String: t.ParentTaskIDs[0], Valid: true}
-	}
-	if len(t.ActionGroupIDs) > 0 && t.ActionGroupIDs[0] != "" {
-		headingUUID = sql.NullString{String: t.ActionGroupIDs[0], Valid: true}
-	}
-
-	// Convert nullable alarm time offset
-	var alarmTimeOffset sql.NullInt64
-	if t.AlarmTimeOffset != nil {
-		alarmTimeOffset = sql.NullInt64{Int64: int64(*t.AlarmTimeOffset), Valid: true}
-	}
-
-	// Convert InTrash to integer
-	var inTrash int
-	if t.InTrash {
-		inTrash = 1
-	}
-
-	// Insert or replace the task
 	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO tasks (
-			uuid, type, title, note, status, schedule,
-			scheduled_date, deadline_date, completion_date, creation_date, modification_date,
-			"index", today_index, in_trash, area_uuid, project_uuid, heading_uuid,
-			alarm_time_offset, recurrence_rule, deleted
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-	`,
-		t.UUID, int(t.Type), t.Title, t.Note, int(t.Status), int(t.Schedule),
-		scheduledDate, deadlineDate, completionDate, creationDate, modificationDate,
-		t.Index, t.TodayIndex, inTrash, areaUUID, projectUUID, headingUUID,
-		alarmTimeOffset, sql.NullString{}, // recurrence_rule not directly on Task struct
-	)
+  INSERT OR REPLACE INTO tasks (
+   uuid, type, title, note, status, schedule, scheduled_date, deadline_date, completion_date,
+   creation_date, modification_date, "index", today_index, in_trash, area_uuid, project_uuid,
+   heading_uuid, alarm_time_offset, start_bucket, today_reference_date
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ `, t.UUID, t.Type, t.Title, t.Note, t.Status, t.Schedule, unix(t.ScheduledDate), unix(t.DeadlineDate),
+		unix(t.CompletionDate), unix(&t.CreationDate), unix(t.ModificationDate), t.Index, t.TodayIndex,
+		t.InTrash, firstID(t.AreaIDs), firstID(t.ParentTaskIDs), firstID(t.ActionGroupIDs), t.AlarmTimeOffset,
+		t.StartBucket, unix(t.TodayIndexReferenceDate))
 	if err != nil {
 		return err
 	}
@@ -207,13 +127,13 @@ func (s *Syncer) markTaskDeleted(uuid string) error {
 // Returns nil, nil if the area is not found or is deleted.
 func (s *Syncer) getArea(uuid string) (*things.Area, error) {
 	row := s.db.QueryRow(`
-		SELECT uuid, title
+		SELECT uuid, title, "index"
 		FROM areas
 		WHERE uuid = ? AND deleted = 0
 	`, uuid)
 
 	var a things.Area
-	err := row.Scan(&a.UUID, &a.Title)
+	err := row.Scan(&a.UUID, &a.Title, &a.Index)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -227,9 +147,9 @@ func (s *Syncer) getArea(uuid string) (*things.Area, error) {
 // saveArea inserts or updates an area in the database.
 func (s *Syncer) saveArea(a *things.Area) error {
 	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO areas (uuid, title, deleted)
-		VALUES (?, ?, 0)
-	`, a.UUID, a.Title)
+		INSERT OR REPLACE INTO areas (uuid, title, "index", deleted)
+		VALUES (?, ?, ?, 0)
+	`, a.UUID, a.Title, a.Index)
 	return err
 }
 
@@ -384,8 +304,10 @@ func (s *Syncer) getSyncState() (historyID string, serverIndex int, err error) {
 // saveSyncState saves the current sync state to the database.
 func (s *Syncer) saveSyncState(historyID string, serverIndex int) error {
 	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO sync_state (id, history_id, server_index, last_sync_at)
-		VALUES (1, ?, ?, ?)
+		INSERT INTO sync_state (id, history_id, server_index, last_sync_at)
+  VALUES (1, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET history_id=excluded.history_id, server_index=excluded.server_index,
+   last_sync_at=excluded.last_sync_at, needs_replay=0
 	`, historyID, serverIndex, time.Now().Unix())
 	return err
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	things "github.com/pdurlej/things-cloud-sdk"
+	"github.com/pdurlej/things-cloud-sdk/internal/tasks"
 	"github.com/pdurlej/things-cloud-sdk/sync"
 	"github.com/pdurlej/things-cloud-sdk/syncutil"
 )
@@ -259,7 +260,7 @@ func getTaskContext(task *things.Task, syncer *sync.Syncer) *TaskContext {
 }
 
 // getTaskLocation determines where a task is (inbox, today, etc.)
-func getTaskLocation(task *things.Task, syncer *sync.Syncer) string {
+func getTaskLocation(task *things.Task) string {
 	if task == nil {
 		return "unknown"
 	}
@@ -274,25 +275,10 @@ func getTaskLocation(task *things.Task, syncer *sync.Syncer) string {
 		return "completed"
 	}
 
-	// Based on schedule/start state
-	switch task.Schedule {
-	case things.TaskScheduleInbox:
-		return "inbox"
-	case things.TaskScheduleAnytime:
-		// Check if it has a today index (actually in today vs anytime)
-		if task.TodayIndex != 0 {
-			return "today"
-		}
-		return "anytime"
-	case things.TaskScheduleSomeday:
-		// Check if scheduled (upcoming) vs someday
-		if task.ScheduledDate != nil && !task.ScheduledDate.IsZero() {
-			return "upcoming"
-		}
-		return "someday"
+	if task.Status == things.TaskStatusCanceled {
+		return "canceled"
 	}
-
-	return "unknown"
+	return tasks.View(task, tasks.Tomorrow(time.Now()))
 }
 
 // buildRichChanges converts sync changes to rich format with context
@@ -310,7 +296,7 @@ func buildRichChanges(changes []sync.Change, syncer *sync.Syncer) []RichChange {
 			rich.Type = "task_created"
 			if v.Task != nil {
 				rich.Title = v.Task.Title
-				rich.Where = getTaskLocation(v.Task, syncer)
+				rich.Where = getTaskLocation(v.Task)
 				rich.Context = getTaskContext(v.Task, syncer)
 				rich.Tags = getTaskTags(v.Task, syncer)
 			}
@@ -512,7 +498,7 @@ func buildState(syncer *sync.Syncer) StateOutput {
 	}
 
 	// Today
-	today, _ := state.TasksInToday(sync.QueryOpts{})
+	today := todayTasks(state)
 	for _, t := range today {
 		info := taskToInfo(t, syncer, "today")
 		output.Today = append(output.Today, info)
@@ -547,13 +533,11 @@ func taskToInfo(t *things.Task, syncer *sync.Syncer, when string) TaskInfo {
 		info.CreatedAt = t.CreationDate
 	}
 
-	// Move count from history
-	changes, _ := syncer.ChangesForEntity(t.UUID)
-	for _, c := range changes {
-		if strings.HasPrefix(c.ChangeType(), "TaskMovedTo") {
-			info.MoveCount++
-		}
+	moves, err := syncer.TaskMoveCount(t.UUID)
+	if err != nil {
+		log.Fatalf("load task move count: %v", err)
 	}
+	info.MoveCount = moves
 
 	// Deadline
 	if t.DeadlineDate != nil && !t.DeadlineDate.IsZero() {
@@ -784,9 +768,17 @@ type PatternView struct {
 	NeglectedAreas []string   `json:"neglectedAreas"` // Areas with no activity
 }
 
+func todayTasks(state *sync.State) []*things.Task {
+	today, err := state.TasksInToday(sync.QueryOpts{})
+	if err != nil {
+		log.Fatalf("load Today: %v", err)
+	}
+	return today
+}
+
 func printTodayView(syncer *sync.Syncer) {
 	state := syncer.State()
-	today, _ := state.TasksInToday(sync.QueryOpts{})
+	today := todayTasks(state)
 
 	view := TodayView{
 		Tasks:      []TaskInfo{},
@@ -905,7 +897,7 @@ func printReviewView(syncer *sync.Syncer) {
 	}
 
 	// Get remaining today tasks
-	today, _ := state.TasksInToday(sync.QueryOpts{})
+	today := todayTasks(state)
 	for _, t := range today {
 		info := taskToInfo(t, syncer, "today")
 		view.StillInToday = append(view.StillInToday, info)
@@ -933,7 +925,7 @@ func printPatternsView(syncer *sync.Syncer) {
 	}
 
 	// Find rescheduled tasks (anywhere, not just today)
-	today, _ := state.TasksInToday(sync.QueryOpts{})
+	today := todayTasks(state)
 	for _, t := range today {
 		info := taskToInfo(t, syncer, "today")
 		if info.MoveCount >= 3 {
@@ -951,7 +943,7 @@ func printPatternsView(syncer *sync.Syncer) {
 		if seenUUIDs[t.UUID] {
 			continue // Already checked in today
 		}
-		info := taskToInfo(t, syncer, getTaskLocation(t, syncer))
+		info := taskToInfo(t, syncer, getTaskLocation(t))
 		if info.MoveCount >= 3 {
 			view.Rescheduled = append(view.Rescheduled, info)
 		}

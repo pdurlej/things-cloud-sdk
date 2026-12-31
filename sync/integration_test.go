@@ -236,6 +236,28 @@ func TestProcessItemsUsesItemServerIndex(t *testing.T) {
 	}
 }
 
+func TestTodayAcrossHistoryVersions(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_, err = s.processItems([]things.Item{
+		{UUID: "carried", Kind: "Task2", P: json.RawMessage(`{"sr":86400,"st":1}`)},
+		{UUID: "cleared", Kind: "Task4", P: json.RawMessage(`{"sr":86400,"st":1}`)},
+		{UUID: "cleared", Kind: "Task7", Action: 1, P: json.RawMessage(`{"sr":null,"tir":86400}`)},
+		{UUID: "cancelled", Kind: "Task6", P: json.RawMessage(`{"sr":86400,"st":1,"ss":2}`)},
+		{UUID: "due", Kind: "Task7", P: json.RawMessage(`{"dd":172800,"st":1}`)},
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.State().TasksInToday(QueryOpts{})
+	if err != nil || len(got) != 2 || got[0].UUID != "due" || got[1].UUID != "carried" {
+		t.Fatalf("today = %v, %v", got, err)
+	}
+}
+
 func TestStateQueries(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -247,8 +269,9 @@ func TestStateQueries(t *testing.T) {
 	defer syncer.Close()
 
 	// Create test data directly
-	today := startOfDay(time.Now())
-	tomorrow := today.Add(24 * time.Hour)
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	tomorrow := today.AddDate(0, 0, 1)
 
 	syncer.saveTask(&things.Task{UUID: "inbox-1", Title: "Inbox Task", Schedule: things.TaskScheduleInbox, Status: things.TaskStatusPending})
 	syncer.saveTask(&things.Task{UUID: "anytime-1", Title: "Anytime Task", Schedule: things.TaskScheduleAnytime, Status: things.TaskStatusPending})
