@@ -236,6 +236,7 @@ Read commands:
 ```bash
 things-cloud-cli list [--today] [--inbox] [--anytime] [--someday] [--upcoming] [--search QUERY] [--area NAME] [--project NAME] [--simple|--format full|simple]
 things-cloud-cli today [--simple|--format full|simple]
+things-cloud-cli views <comma-separated-lists> [--since RFC3339|YYYY-MM-DD] [--completed-limit N]
 things-cloud-cli inbox [--simple|--format full|simple]
 things-cloud-cli anytime [--simple|--format full|simple]
 things-cloud-cli someday [--simple|--format full|simple]
@@ -248,6 +249,12 @@ things-cloud-cli areas
 things-cloud-cli projects
 things-cloud-cli tags
 ```
+
+For a daily review, run `things-cloud-cli views today,inbox,completed --completed-limit 50`.
+The result contains full task arrays from a single cloud refresh. Run the
+process in the user's time zone so Today rolls over on their local calendar.
+See [Today and multi-list reads](docs/contracts.md#today-and-multi-list-reads)
+for ordering, cache upgrades and limitations.
 
 Normal list views hide completed tasks. Use `completed` or `logbook` when an
 agent needs explicit completion evidence instead of inferring completion from

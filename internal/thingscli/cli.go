@@ -4,16 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
-	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	thingscloud "github.com/pdurlej/things-cloud-sdk"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloud"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloudid"
 	"github.com/pdurlej/things-cloud-sdk/internal/config"
 	memory "github.com/pdurlej/things-cloud-sdk/state/memory"
 )
@@ -134,25 +135,6 @@ func textNote(s string) WireNote {
 
 func defaultExtension() WireExtension {
 	return WireExtension{Sn: map[string]any{}, TypeTag: "oo"}
-}
-
-func generateUUID() string {
-	u := uuid.New()
-	// Base58 alphabet (Bitcoin/Flickr): no 0, O, I, l
-	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-	n := new(big.Int).SetBytes(u[:])
-	base := big.NewInt(58)
-	mod := new(big.Int)
-	var encoded []byte
-	for n.Sign() > 0 {
-		n.DivMod(n, base, mod)
-		encoded = append(encoded, alphabet[mod.Int64()])
-	}
-	// Reverse (big-endian)
-	for i, j := 0, len(encoded)-1; i < j; i, j = i+1, j-1 {
-		encoded[i], encoded[j] = encoded[j], encoded[i]
-	}
-	return string(encoded)
 }
 
 func nowTs() float64 {
@@ -756,15 +738,10 @@ func (u *taskUpdate) build() map[string]any {
 // ---------------------------------------------------------------------------
 
 type cliContext struct {
-	client  *thingscloud.Client
 	history *thingscloud.History
 }
 
-type cliStateCache struct {
-	HistoryID   string        `json:"historyId"`
-	ServerIndex int           `json:"serverIndex"`
-	State       *memory.State `json:"state"`
-}
+type cliStateCache = cloud.Snapshot
 
 func commandNeedsHistoryHead(cmd string) bool {
 	switch cmd {
@@ -798,20 +775,16 @@ func loadCLIStateCache(path string) (*cliStateCache, error) {
 	if err := json.Unmarshal(bs, &cache); err != nil {
 		return nil, err
 	}
-	if cache.State == nil {
-		cache.State = memory.NewState()
-	} else {
-		normalizeMemoryState(cache.State)
+	if cache.Version != cloud.Version || cache.State == nil {
+		return nil, nil
 	}
-	return &cache, nil
-}
-
-func normalizeMemoryState(state *memory.State) {
-	if state.Areas == nil {
-		state.Areas = map[string]*thingscloud.Area{}
-	}
+	// A serialized empty map and JSON null both represent an empty collection.
+	state := cache.State
 	if state.Tasks == nil {
 		state.Tasks = map[string]*thingscloud.Task{}
+	}
+	if state.Areas == nil {
+		state.Areas = map[string]*thingscloud.Area{}
 	}
 	if state.Tags == nil {
 		state.Tags = map[string]*thingscloud.Tag{}
@@ -819,108 +792,63 @@ func normalizeMemoryState(state *memory.State) {
 	if state.CheckListItems == nil {
 		state.CheckListItems = map[string]*thingscloud.CheckListItem{}
 	}
+	return &cache, nil
 }
 
+// Readers may race an overlapping refresh. Only publish a complete file.
 func saveCLIStateCache(path string, cache *cliStateCache) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	bs, err := json.MarshalIndent(cache, "", "  ")
+	tmp, err := os.CreateTemp(dir, ".things-cache-*")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, bs, 0o600)
+	defer os.Remove(tmp.Name())
+	cache.Version = cloud.Version
+	err = json.NewEncoder(tmp).Encode(cache)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func initCLI(syncHistoryHead bool) *cliContext {
-	cfg, err := config.Load()
+	history, err := cloud.Connect()
 	if err != nil {
-		fatal("load config", err)
-	}
-	if cfg.Username == "" {
-		fatalf("THINGS_USERNAME or config username is required")
-	}
-	if cfg.Password == "" {
-		fatalf("THINGS_PASSWORD or config password is required")
-	}
-
-	c := thingscloud.New(thingscloud.APIEndpoint, cfg.Username, cfg.Password)
-	if os.Getenv("THINGS_DEBUG") != "" {
-		c.Debug = true
-	}
-
-	if _, err := c.Verify(); err != nil {
-		fatal("login", err)
-	}
-
-	history, err := c.OwnHistory()
-	if err != nil {
-		fatal("get history", err)
+		fatal("connect", err)
 	}
 	if syncHistoryHead {
 		if err := history.Sync(); err != nil {
 			fatal("sync history", err)
 		}
 	}
-
-	return &cliContext{client: c, history: history}
-}
-
-func (ctx *cliContext) serverIndex() int {
-	history, err := ctx.client.History(ctx.history.ID)
-	if err != nil {
-		fatal("get server index", err)
-	}
-	return history.LatestServerIndex
+	return &cliContext{history: history}
 }
 
 func (ctx *cliContext) loadState() *memory.State {
-	cachePath := cliStateCachePath()
-	cache, err := loadCLIStateCache(cachePath)
+	path := cliStateCachePath()
+	cache, err := loadCLIStateCache(path)
 	if err != nil {
 		fatal("load state cache", err)
 	}
-
-	state := memory.NewState()
-	startIndex := 0
-	if cache != nil && cache.HistoryID == ctx.history.ID {
-		state = cache.State
-		startIndex = cache.ServerIndex
+	if cache == nil {
+		cache = &cliStateCache{}
 	}
-
-	latestServerIndex := ctx.serverIndex()
-	if startIndex > latestServerIndex {
-		state = memory.NewState()
-		startIndex = 0
+	changed, err := cache.Refresh(ctx.history)
+	if err != nil {
+		fatal("refresh state", err)
 	}
-
-	for {
-		if startIndex >= latestServerIndex {
-			break
-		}
-		ctx.history.LoadedServerIndex = startIndex
-		items, hasMore, err := ctx.history.Items(thingscloud.ItemsOptions{StartIndex: startIndex})
-		if err != nil {
-			fatal("fetch items", err)
-		}
-		if err := state.Update(items...); err != nil {
-			fatal("update state", err)
-		}
-		startIndex = ctx.history.LoadedServerIndex
-		if !hasMore {
-			break
+	if changed {
+		if err := saveCLIStateCache(path, cache); err != nil {
+			fatal("save state cache", err)
 		}
 	}
-
-	if err := saveCLIStateCache(cachePath, &cliStateCache{
-		HistoryID:   ctx.history.ID,
-		ServerIndex: startIndex,
-		State:       state,
-	}); err != nil {
-		fatal("save state cache", err)
-	}
-
-	return state
+	return cache.State
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,83 +1091,35 @@ func parseOutputArgs(args []string) ([]string, string) {
 	return out, format
 }
 
-func sameDay(a, b time.Time) bool {
-	ay, am, ad := a.Date()
-	by, bm, bd := b.Date()
-	return ay == by && am == bm && ad == bd
+func listTasks(state *memory.State, opts map[string]string) []TaskOutput {
+	view := "all"
+	for _, key := range []string{"today", "inbox", "anytime", "someday", "upcoming"} {
+		if _, ok := opts[key]; ok {
+			if view != "all" {
+				return []TaskOutput{}
+			}
+			view = key
+		}
+	}
+	var area, project string
+	if name, ok := opts["area"]; ok {
+		area = findAreaUUID(state, name)
+	}
+	if name, ok := opts["project"]; ok {
+		project = findProjectUUID(state, name)
+	}
+	return taskOutputs(state.Active(view, opts["search"], time.Now()), area, project)
 }
 
-func listTasks(state *memory.State, opts map[string]string) []TaskOutput {
-	now := time.Now().UTC()
-	tomorrowStart := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
-	searchQuery := strings.ToLower(strings.TrimSpace(opts["search"]))
-
-	var tasks []TaskOutput
-	for _, task := range state.Tasks {
-		if task.InTrash || task.Status == 3 || task.Type == thingscloud.TaskTypeProject {
+func taskOutputs(matches []*thingscloud.Task, area, project string) []TaskOutput {
+	out := make([]TaskOutput, 0, len(matches))
+	for _, t := range matches {
+		if area != "" && !slices.Contains(t.AreaIDs, area) || project != "" && !slices.Contains(t.ParentTaskIDs, project) {
 			continue
 		}
-
-		// Filters
-		if _, ok := opts["today"]; ok {
-			if task.Schedule != thingscloud.TaskScheduleAnytime || task.ScheduledDate == nil || !sameDay(*task.ScheduledDate, now) {
-				continue
-			}
-		}
-		if _, ok := opts["inbox"]; ok {
-			if task.Schedule != thingscloud.TaskScheduleInbox {
-				continue
-			}
-		}
-		if _, ok := opts["anytime"]; ok {
-			if task.Schedule != thingscloud.TaskScheduleAnytime || task.ScheduledDate != nil {
-				continue
-			}
-		}
-		if _, ok := opts["someday"]; ok {
-			if task.Schedule != thingscloud.TaskScheduleSomeday || task.ScheduledDate != nil {
-				continue
-			}
-		}
-		if _, ok := opts["upcoming"]; ok {
-			if task.Schedule != thingscloud.TaskScheduleSomeday || task.ScheduledDate == nil || task.ScheduledDate.Before(tomorrowStart) {
-				continue
-			}
-		}
-		if searchQuery != "" {
-			title := strings.ToLower(task.Title)
-			note := strings.ToLower(task.Note)
-			if !strings.Contains(title, searchQuery) && !strings.Contains(note, searchQuery) {
-				continue
-			}
-		}
-		if areaName, ok := opts["area"]; ok {
-			areaUUID := findAreaUUID(state, areaName)
-			if !containsStr(task.AreaIDs, areaUUID) {
-				continue
-			}
-		}
-		if projectName, ok := opts["project"]; ok {
-			projectUUID := findProjectUUID(state, projectName)
-			if !containsStr(task.ParentTaskIDs, projectUUID) {
-				continue
-			}
-		}
-
-		tasks = append(tasks, taskToOutput(task))
+		out = append(out, taskToOutput(t))
 	}
-
-	sort.Slice(tasks, func(i, j int) bool {
-		if tasks[i].ScheduledDate != nil && tasks[j].ScheduledDate != nil && *tasks[i].ScheduledDate != *tasks[j].ScheduledDate {
-			return *tasks[i].ScheduledDate < *tasks[j].ScheduledDate
-		}
-		if tasks[i].Title != tasks[j].Title {
-			return tasks[i].Title < tasks[j].Title
-		}
-		return tasks[i].UUID < tasks[j].UUID
-	})
-
-	return tasks
+	return out
 }
 
 func completedTasks(state *memory.State, opts map[string]string) []CompletedTaskOutput {
@@ -1260,9 +1140,9 @@ func completedTasks(state *memory.State, opts map[string]string) []CompletedTask
 	}
 	limit := parseLimit(opts)
 
-	var tasks []CompletedTaskOutput
+	tasks := []CompletedTaskOutput{}
 	for _, task := range state.Tasks {
-		if task.Type == thingscloud.TaskTypeProject || task.Status != thingscloud.TaskStatusCompleted {
+		if task.InTrash || task.Type == thingscloud.TaskTypeProject || task.Status != thingscloud.TaskStatusCompleted {
 			continue
 		}
 		if task.CompletionDate != nil {
@@ -1301,6 +1181,24 @@ func completedTasks(state *memory.State, opts map[string]string) []CompletedTask
 	return tasks
 }
 
+// readViews loads every requested list at the same cursor and calendar boundary.
+// Only completion evidence is bounded; active counts must remain exact.
+func readViews(state *memory.State, names string, opts map[string]string) (map[string]any, error) {
+	now := time.Now()
+	out := make(map[string]any)
+	for _, name := range strings.Split(names, ",") {
+		switch name {
+		case "today", "inbox", "anytime", "someday", "upcoming":
+			out[name] = taskOutputs(state.Active(name, "", now), "", "")
+		case "completed", "logbook":
+			out[name] = completedTasks(state, map[string]string{"since": opts["since"], "limit": opts["completed-limit"]})
+		default:
+			return nil, fmt.Errorf("unknown view %q", name)
+		}
+	}
+	return out, nil
+}
+
 func cmdList(state *memory.State, args []string) {
 	args, format := parseOutputArgs(args)
 	outputTasks(listTasks(state, parseArgs(args)), format)
@@ -1324,6 +1222,11 @@ func cmdCompleted(state *memory.State, args []string) {
 
 func cmdShow(state *memory.State, uuid string, args []string) {
 	_, format := parseOutputArgs(args)
+	uuid = cloudid.Canonical(uuid)
+	if t := state.Tasks[uuid]; t != nil {
+		outputTask(taskToOutput(t), format)
+		return
+	}
 	for _, task := range state.Tasks {
 		if strings.HasPrefix(task.UUID, uuid) {
 			outputTask(taskToOutput(task), format)
@@ -1395,15 +1298,6 @@ func findProjectUUID(state *memory.State, name string) string {
 	return ""
 }
 
-func containsStr(slice []string, s string) bool {
-	for _, v := range slice {
-		if v == s {
-			return true
-		}
-	}
-	return false
-}
-
 // ---------------------------------------------------------------------------
 // Write commands
 // ---------------------------------------------------------------------------
@@ -1412,7 +1306,7 @@ func buildChecklistItemEnvelopes(taskUUID string, items []string) []thingscloud.
 	now := nowTs()
 	envelopes := make([]thingscloud.Identifiable, 0, len(items))
 	for i, title := range items {
-		itemUUID := generateUUID()
+		itemUUID := cloudid.New()
 		payload := ChecklistItemCreatePayload{
 			Cd: now,
 			Md: nil,
@@ -1446,7 +1340,7 @@ func cmdCreate(history *thingscloud.History, args []string) {
 
 	taskUUID := opts["uuid"]
 	if taskUUID == "" {
-		taskUUID = generateUUID()
+		taskUUID = cloudid.New()
 	}
 
 	payload, err := newTaskCreatePayloadWithRepeat(title, opts)
@@ -1598,7 +1492,7 @@ func cmdTrash(history *thingscloud.History, taskUUID string, dryRun bool) {
 }
 
 func cmdPurge(history *thingscloud.History, taskUUID string, dryRun bool) {
-	tombstoneUUID := generateUUID()
+	tombstoneUUID := cloudid.New()
 	payload := map[string]any{
 		"dloid": taskUUID,
 		"dld":   nowTs(),
@@ -1633,7 +1527,7 @@ func cmdCreateArea(history *thingscloud.History, args []string) {
 
 	areaUUID := opts["uuid"]
 	if areaUUID == "" {
-		areaUUID = generateUUID()
+		areaUUID = cloudid.New()
 	}
 
 	tg := []string{}
@@ -1666,7 +1560,7 @@ func cmdCreateTag(history *thingscloud.History, args []string) {
 
 	tagUUID := opts["uuid"]
 	if tagUUID == "" {
-		tagUUID = generateUUID()
+		tagUUID = cloudid.New()
 	}
 
 	// Per HAR: ix is negative, sh is null on create, pn is []
@@ -1795,7 +1689,7 @@ func buildBatchCreate(op BatchOp) (thingscloud.Identifiable, map[string]string, 
 
 	taskUUID := op.UUID
 	if taskUUID == "" {
-		taskUUID = generateUUID()
+		taskUUID = cloudid.New()
 	}
 
 	// Convert BatchOp to opts map for newTaskCreatePayload
@@ -1874,7 +1768,7 @@ func buildBatchPurge(op BatchOp) (thingscloud.Identifiable, map[string]string, e
 		return nil, nil, fmt.Errorf("purge requires uuid")
 	}
 
-	tombstoneUUID := generateUUID()
+	tombstoneUUID := cloudid.New()
 	payload := map[string]any{
 		"dloid": op.UUID,
 		"dld":   nowTs(),
@@ -2021,6 +1915,7 @@ func printUsage() {
 
 Read commands (use an incremental local state cache):
   list [--today] [--inbox] [--anytime] [--someday] [--upcoming] [--search QUERY] [--area NAME] [--project NAME] [--simple|--format full|simple]
+  views <comma-separated-lists> [--since RFC3339|YYYY-MM-DD] [--completed-limit N]
   today [--simple|--format full|simple]
   inbox [--simple|--format full|simple]
   anytime [--simple|--format full|simple]
@@ -2102,6 +1997,15 @@ func Main() {
 
 	switch cmd {
 	// Read commands - need state
+	case "views":
+		requireArgs(args, 1, "things-cloud-cli views today,inbox,completed [--since YYYY-MM-DD] [--completed-limit N]")
+		views, err := readViews(ctx.loadState(), args[0], parseArgs(args[1:]))
+		if err != nil {
+			fatal("views", err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(views); err != nil {
+			fatal("encode views", err)
+		}
 	case "list":
 		cmdList(ctx.loadState(), args)
 	case "today":

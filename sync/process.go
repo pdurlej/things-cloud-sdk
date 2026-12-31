@@ -6,31 +6,12 @@ import (
 	"time"
 
 	things "github.com/pdurlej/things-cloud-sdk"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloudid"
+	"github.com/pdurlej/things-cloud-sdk/internal/tasks"
 )
 
-// Note: database/sql types are used via the dbExecutor interface defined in sync.go
-
-// processItems processes a batch of Things Cloud items into semantic changes.
-// The baseIndex is the starting server index for this batch.
+// processItems runs inside the transaction that advances the cursor.
 func (s *Syncer) processItems(items []things.Item, baseIndex int) ([]Change, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-
-	// Wrap entire batch in a transaction for massive performance improvement
-	tx, err := s.rawDB.Begin()
-	if err != nil {
-		return nil, fmt.Errorf("beginning transaction: %w", err)
-	}
-	defer tx.Rollback() // No-op if committed
-
-	batch := &Syncer{
-		rawDB:   s.rawDB,
-		db:      tx,
-		client:  s.client,
-		history: s.history,
-	}
-
 	var allChanges []Change
 
 	for i, item := range items {
@@ -40,24 +21,20 @@ func (s *Syncer) processItems(items []things.Item, baseIndex int) ([]Change, err
 		}
 		ts := time.Now()
 
-		changes, err := batch.processItem(item, serverIndex, ts)
+		changes, err := s.processItem(item, serverIndex, ts)
 		if err != nil {
 			return nil, fmt.Errorf("processing item %s: %w", item.UUID, err)
 		}
 
-		// Log each change
+		if serverIndex < s.logFrom {
+			continue // Rebuilding an already logged portion of a v2 history.
+		}
 		for _, change := range changes {
-			payload, _ := json.Marshal(item.P)
-			if err := batch.logChange(serverIndex, change, string(payload)); err != nil {
+			if err := s.logChange(serverIndex, change, string(item.P)); err != nil {
 				return nil, fmt.Errorf("logging change: %w", err)
 			}
 		}
-
 		allChanges = append(allChanges, changes...)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("committing transaction: %w", err)
 	}
 
 	return allChanges, nil
@@ -65,20 +42,33 @@ func (s *Syncer) processItems(items []things.Item, baseIndex int) ([]Change, err
 
 // processItem routes an item to the correct handler based on its Kind.
 func (s *Syncer) processItem(item things.Item, serverIndex int, ts time.Time) ([]Change, error) {
+	id := cloudid.Canonical(item.UUID)
+	if s.logFrom > 0 && id != item.UUID {
+		// Keep the original v2 log intact. Map its keys in the replay transaction.
+		if _, err := s.db.Exec("INSERT OR IGNORE INTO legacy_ids VALUES (?, ?)", item.UUID, id); err != nil {
+			return nil, err
+		}
+	}
+	item.UUID = id
 	switch item.Kind {
-	case things.ItemKindTask, things.ItemKindTask4, things.ItemKindTask3, things.ItemKindTaskPlain:
+	case things.ItemKindTask7, things.ItemKindTask, things.ItemKindTask5, things.ItemKindTask4, things.ItemKindTask3, things.ItemKindTask2, things.ItemKindTaskPlain:
 		return s.processTaskItem(item, serverIndex, ts)
 	case things.ItemKindArea, things.ItemKindArea3, things.ItemKindAreaPlain:
 		return s.processAreaItem(item, serverIndex, ts)
-	case things.ItemKindTag, things.ItemKindTag4, things.ItemKindTagPlain:
+	case things.ItemKindTag, things.ItemKindTag4, things.ItemKindTag2, things.ItemKindTagPlain:
 		return s.processTagItem(item, serverIndex, ts)
 	case things.ItemKindChecklistItem, things.ItemKindChecklistItem2, things.ItemKindChecklistItem3:
 		return s.processChecklistItem(item, serverIndex, ts)
 	case things.ItemKindTombstone:
 		return s.processTombstone(item, serverIndex, ts)
-	case things.ItemKindSettings:
-		// Settings items are ignored for now
-		return nil, nil
+	case "Settings", "Settings2", things.ItemKindSettings, "Settings4", "Settings5":
+		var prefs things.Setting
+		if json.Unmarshal(item.P, &prefs) != nil || prefs.GroupTodayByParent == nil {
+			return nil, nil
+		}
+		_, err := s.db.Exec(`INSERT INTO sync_state (id, history_id, group_today_by_parent) VALUES (1, '', ?)
+    ON CONFLICT(id) DO UPDATE SET group_today_by_parent=excluded.group_today_by_parent`, *prefs.GroupTodayByParent)
+		return nil, err
 	default:
 		// Unknown item kind - create an UnknownChange
 		return []Change{UnknownChange{
@@ -108,14 +98,10 @@ func (s *Syncer) processTaskItem(item things.Item, serverIndex int, ts time.Time
 		return detectTaskChanges(old, nil, serverIndex, ts), nil
 	}
 
-	// Unmarshal the payload
-	var payload things.TaskActionItemPayload
-	if err := json.Unmarshal(item.P, &payload); err != nil {
+	newTask, err := tasks.Apply(old, item)
+	if err != nil {
 		return nil, fmt.Errorf("unmarshaling task payload: %w", err)
 	}
-
-	// Apply payload to build new state
-	newTask := applyTaskPayload(old, item.UUID, payload)
 
 	// Save the new state
 	if err := s.saveTask(newTask); err != nil {
@@ -154,10 +140,13 @@ func (s *Syncer) processAreaItem(item things.Item, serverIndex int, ts time.Time
 	newArea := &things.Area{UUID: item.UUID}
 	if old != nil {
 		// Copy old state
-		newArea.Title = old.Title
+		*newArea = *old
 	}
 
 	// Apply payload fields
+	if payload.IX != nil {
+		newArea.Index = *payload.IX
+	}
 	if payload.Title != nil {
 		newArea.Title = *payload.Title
 	}
@@ -212,7 +201,7 @@ func (s *Syncer) processTagItem(item things.Item, serverIndex int, ts time.Time)
 		newTag.ShortHand = *payload.ShortHand
 	}
 	if payload.ParentTagIDs != nil {
-		newTag.ParentTagIDs = *payload.ParentTagIDs
+		newTag.ParentTagIDs = cloudid.IDs(*payload.ParentTagIDs)
 	}
 
 	// Save the new state
@@ -281,7 +270,7 @@ func (s *Syncer) processChecklistItem(item things.Item, serverIndex int, ts time
 		newItem.CompletionDate = payload.CompletionDate.Time()
 	}
 	if payload.TaskIDs != nil {
-		newItem.TaskIDs = *payload.TaskIDs
+		newItem.TaskIDs = cloudid.IDs(*payload.TaskIDs)
 	}
 
 	// Get the parent task for context in changes (if available)
@@ -308,7 +297,7 @@ func (s *Syncer) processTombstone(item things.Item, serverIndex int, ts time.Tim
 		return nil, fmt.Errorf("unmarshaling tombstone payload: %w", err)
 	}
 
-	deletedUUID := payload.DeletedObjectID
+	deletedUUID := cloudid.Canonical(payload.DeletedObjectID)
 	var changes []Change
 
 	// Try to find and delete the object in each table
@@ -350,144 +339,4 @@ func (s *Syncer) processTombstone(item things.Item, serverIndex int, ts time.Tim
 
 	// Object not found - might have been deleted already or never synced
 	return nil, nil
-}
-
-// applyTaskPayload applies a task payload to an existing task state (or creates a new one).
-func applyTaskPayload(old *things.Task, uuid string, p things.TaskActionItemPayload) *things.Task {
-	// Start with old state or create new with defaults
-	t := &things.Task{
-		UUID:     uuid,
-		Schedule: things.TaskScheduleAnytime, // Default schedule for new tasks
-	}
-
-	if old != nil {
-		// Copy all fields from old state
-		t.CreationDate = old.CreationDate
-		t.ModificationDate = old.ModificationDate
-		t.Status = old.Status
-		t.Title = old.Title
-		t.Note = old.Note
-		t.ScheduledDate = old.ScheduledDate
-		t.CompletionDate = old.CompletionDate
-		t.DeadlineDate = old.DeadlineDate
-		t.Index = old.Index
-		t.AreaIDs = old.AreaIDs
-		t.ParentTaskIDs = old.ParentTaskIDs
-		t.ActionGroupIDs = old.ActionGroupIDs
-		t.InTrash = old.InTrash
-		t.Schedule = old.Schedule
-		t.Type = old.Type
-		t.TodayIndex = old.TodayIndex
-		t.DueOrder = old.DueOrder
-		t.AlarmTimeOffset = old.AlarmTimeOffset
-		t.TagIDs = old.TagIDs
-		t.RecurrenceIDs = old.RecurrenceIDs
-		t.DelegateIDs = old.DelegateIDs
-	}
-
-	// Apply each non-nil field from payload
-	if p.CreationDate != nil {
-		t.CreationDate = *p.CreationDate.Time()
-	}
-	if p.ModificationDate != nil {
-		t.ModificationDate = p.ModificationDate.Time()
-	}
-	if p.Status != nil {
-		t.Status = *p.Status
-	}
-	if p.Title != nil {
-		t.Title = *p.Title
-	}
-	if p.ScheduledDate != nil {
-		t.ScheduledDate = p.ScheduledDate.Time()
-	}
-	if p.TaskIR != nil {
-		// TaskIR (tir) is an alternative scheduled date field
-		t.ScheduledDate = p.TaskIR.Time()
-	}
-	if p.CompletionDate != nil {
-		t.CompletionDate = p.CompletionDate.Time()
-	}
-	if p.DeadlineDate != nil {
-		t.DeadlineDate = p.DeadlineDate.Time()
-	}
-	if p.Index != nil {
-		t.Index = *p.Index
-	}
-	if p.AreaIDs != nil {
-		t.AreaIDs = *p.AreaIDs
-	}
-	if p.ParentTaskIDs != nil {
-		t.ParentTaskIDs = *p.ParentTaskIDs
-	}
-	if p.ActionGroupIDs != nil {
-		t.ActionGroupIDs = *p.ActionGroupIDs
-	}
-	if p.InTrash != nil {
-		t.InTrash = *p.InTrash
-	}
-	if p.Schedule != nil {
-		t.Schedule = *p.Schedule
-	}
-	if p.Type != nil {
-		t.Type = *p.Type
-	}
-	if p.TaskIndex != nil {
-		t.TodayIndex = *p.TaskIndex
-	}
-	if p.DueOrder != nil {
-		t.DueOrder = *p.DueOrder
-	}
-	if p.AlarmTimeOffset != nil {
-		t.AlarmTimeOffset = p.AlarmTimeOffset
-	}
-	if p.TagIDs != nil {
-		t.TagIDs = p.TagIDs
-	}
-	if p.RecurrenceTaskIDs != nil {
-		t.RecurrenceIDs = *p.RecurrenceTaskIDs
-	}
-	if p.DelegateIDs != nil {
-		t.DelegateIDs = *p.DelegateIDs
-	}
-
-	// Handle Note specially: can be string or Note struct with patches
-	if len(p.Note) > 0 {
-		t.Note = parseNotePayload(t.Note, p.Note)
-	}
-
-	return t
-}
-
-// parseNotePayload parses the note field from a task payload.
-// The note can be either a plain string or a structured Note object with patches.
-func parseNotePayload(currentNote string, raw json.RawMessage) string {
-	// First, try to unmarshal as a string (most common case)
-	var noteStr string
-	if err := json.Unmarshal(raw, &noteStr); err == nil {
-		return noteStr
-	}
-
-	// Try to unmarshal as a structured Note
-	var note things.Note
-	if err := json.Unmarshal(raw, &note); err != nil {
-		// If both fail, return the current note unchanged
-		return currentNote
-	}
-
-	// Handle based on note type
-	switch note.Type {
-	case things.NoteTypeFullText:
-		// Full text replacement
-		return note.Value
-	case things.NoteTypeDelta:
-		// Apply patches to current note
-		return things.ApplyPatches(currentNote, note.Patches)
-	default:
-		// Unknown type, return value if present
-		if note.Value != "" {
-			return note.Value
-		}
-		return currentNote
-	}
 }

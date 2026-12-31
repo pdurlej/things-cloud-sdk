@@ -1206,37 +1206,18 @@ func TestDiffStringSlices(t *testing.T) {
 	})
 }
 
-func TestIsToday(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil returns false", func(t *testing.T) {
-		t.Parallel()
-		if isToday(nil) {
-			t.Error("expected nil to return false")
-		}
-	})
-
-	t.Run("today returns true", func(t *testing.T) {
-		t.Parallel()
-		now := time.Now()
-		if !isToday(&now) {
-			t.Error("expected today to return true")
-		}
-	})
-
-	t.Run("yesterday returns false", func(t *testing.T) {
-		t.Parallel()
-		yesterday := time.Now().AddDate(0, 0, -1)
-		if isToday(&yesterday) {
-			t.Error("expected yesterday to return false")
-		}
-	})
-
-	t.Run("tomorrow returns false", func(t *testing.T) {
-		t.Parallel()
-		tomorrow := time.Now().AddDate(0, 0, 1)
-		if isToday(&tomorrow) {
-			t.Error("expected tomorrow to return false")
-		}
-	})
+func TestCarriedTaskLocation(t *testing.T) {
+	yesterday := time.Now().UTC().AddDate(0, 0, -2)
+	task := &things.Task{Schedule: things.TaskScheduleAnytime, ScheduledDate: &yesterday}
+	if taskLocation(task) != LocationToday {
+		t.Fatal("uncompleted past start should be in Today")
+	}
+	task.ScheduledDate = nil
+	if taskLocation(task) != LocationAnytime {
+		t.Fatal("a cleared date should leave Today")
+	}
+	task.DeadlineDate = &yesterday
+	if taskLocation(task) != LocationToday {
+		t.Fatal("past deadline should be in Today")
+	}
 }

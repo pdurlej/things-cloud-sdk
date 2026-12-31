@@ -34,6 +34,30 @@ Rules:
 - `title` is the user-visible Things title.
 - `status` is normalized for agents.
 
+## Today and multi-list reads
+
+```bash
+things-cloud-cli views today,inbox,completed --since 2026-03-01 --completed-limit 50
+```
+
+The output is one object keyed by the requested list names, for example
+`{"today":[],"inbox":[],"completed":[]}`. Each array uses the corresponding
+full CLI format. All lists share one refresh. Only the completed/logbook
+array is limited. An empty Today list is also `[]` in MCP.
+
+Today includes open, started to-dos whose start or deadline has arrived.
+Past starts carry over. A Today index alone does not schedule an item.
+The list respects the evening bucket, parent grouping and Today order.
+It excludes projects, headings and calendar events. Dates use the local
+calendar of the process. Set `TZ` on remote hosts to match the user's zone.
+
+The MCP process checks for deltas on every read. The CLI replaces its
+private cache atomically after a successful refresh. The first read
+rebuilds older cache formats to join legacy UUIDs with newer changes.
+The SDK's separate SQLite sync database upgrades to schema 3. Its next
+sync replays old projections in a transaction and retains the change log.
+These caches are separate from the local Things app database.
+
 ## CLI Task List, Full Format
 
 Commands:
@@ -103,6 +127,7 @@ Rules:
 - `completed` and `logbook` are aliases for completion evidence.
 - `--since` and `--until` accept RFC3339 timestamps or `YYYY-MM-DD`.
 - `--until` is exclusive.
+- Trashed tasks are excluded before the completion limit is applied.
 - Tasks without completion timestamps are omitted when a time window is used.
 
 ## CLI Write Success

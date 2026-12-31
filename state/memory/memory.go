@@ -2,10 +2,12 @@ package memory
 
 import (
 	"encoding/json"
-	// "fmt"
+	"fmt"
 	"sort"
 
 	things "github.com/pdurlej/things-cloud-sdk"
+	"github.com/pdurlej/things-cloud-sdk/internal/cloudid"
+	"github.com/pdurlej/things-cloud-sdk/internal/tasks"
 )
 
 // State is created by applying all history items in order.
@@ -13,10 +15,11 @@ import (
 // is modelled with pointers between the different maps, so concurrent modification
 // is not safe.
 type State struct {
-	Areas          map[string]*things.Area
-	Tasks          map[string]*things.Task
-	Tags           map[string]*things.Tag
-	CheckListItems map[string]*things.CheckListItem
+	GroupTodayByParent bool
+	Areas              map[string]*things.Area
+	Tasks              map[string]*things.Task
+	Tags               map[string]*things.Tag
+	CheckListItems     map[string]*things.CheckListItem
 }
 
 // NewState creates a new, empty state
@@ -27,102 +30,6 @@ func NewState() *State {
 		CheckListItems: map[string]*things.CheckListItem{},
 		Tasks:          map[string]*things.Task{},
 	}
-}
-
-func (s *State) updateTask(item things.TaskActionItem) *things.Task {
-	t, ok := s.Tasks[item.UUID()]
-	if !ok {
-		t = &things.Task{
-			Schedule: things.TaskScheduleAnytime,
-		}
-	}
-	t.UUID = item.UUID()
-
-	if item.P.Title != nil {
-		t.Title = *item.P.Title
-	}
-	if item.P.Type != nil {
-		t.Type = *item.P.Type
-	}
-	if item.P.Status != nil {
-		t.Status = *item.P.Status
-	}
-	if item.P.Index != nil {
-		t.Index = *item.P.Index
-	}
-	if item.P.InTrash != nil {
-		t.InTrash = *item.P.InTrash
-	}
-	if item.P.Schedule != nil {
-		t.Schedule = *item.P.Schedule
-	}
-	if item.P.ScheduledDate != nil {
-		t.ScheduledDate = item.P.ScheduledDate.Time()
-	}
-	if item.P.CompletionDate != nil {
-		t.CompletionDate = item.P.CompletionDate.Time()
-	}
-	if item.P.DeadlineDate != nil {
-		t.DeadlineDate = item.P.DeadlineDate.Time()
-	}
-	if item.P.CreationDate != nil {
-		cd := item.P.CreationDate.Time()
-		t.CreationDate = *cd
-	}
-	if item.P.ModificationDate != nil {
-		t.ModificationDate = item.P.ModificationDate.Time()
-	}
-	if item.P.AreaIDs != nil {
-		ids := *item.P.AreaIDs
-		t.AreaIDs = ids
-	}
-	if item.P.ActionGroupIDs != nil {
-		ids := *item.P.ActionGroupIDs
-		t.ActionGroupIDs = ids
-	}
-	if item.P.ParentTaskIDs != nil {
-		ids := *item.P.ParentTaskIDs
-		t.ParentTaskIDs = ids
-	}
-	if item.P.Note != nil {
-		var noteStr string
-		if err := json.Unmarshal(item.P.Note, &noteStr); err == nil {
-			t.Note = noteStr
-		} else {
-			var note things.Note
-			if err := json.Unmarshal(item.P.Note, &note); err == nil {
-				switch note.Type {
-				case things.NoteTypeFullText:
-					t.Note = note.Value
-				case things.NoteTypeDelta:
-					t.Note = things.ApplyPatches(t.Note, note.Patches)
-				}
-			}
-		}
-	}
-	if item.P.Title != nil {
-		t.Title = *item.P.Title
-	}
-	if item.P.AlarmTimeOffset != nil {
-		t.AlarmTimeOffset = item.P.AlarmTimeOffset
-	}
-	if item.P.TagIDs != nil {
-		t.TagIDs = item.P.TagIDs
-	}
-	if item.P.DueOrder != nil {
-		t.DueOrder = *item.P.DueOrder
-	}
-	if item.P.TaskIndex != nil {
-		t.TodayIndex = *item.P.TaskIndex
-	}
-	if item.P.DelegateIDs != nil {
-		t.DelegateIDs = *item.P.DelegateIDs
-	}
-	if item.P.RecurrenceTaskIDs != nil {
-		t.RecurrenceIDs = *item.P.RecurrenceTaskIDs
-	}
-
-	return t
 }
 
 func (s *State) updateCheckListItem(item things.CheckListActionItem) *things.CheckListItem {
@@ -150,7 +57,7 @@ func (s *State) updateCheckListItem(item things.CheckListActionItem) *things.Che
 	}
 	if item.P.TaskIDs != nil {
 		ids := *item.P.TaskIDs
-		c.TaskIDs = ids
+		c.TaskIDs = cloudid.IDs(ids)
 	}
 
 	return c
@@ -162,6 +69,9 @@ func (s *State) updateArea(item things.AreaActionItem) *things.Area {
 		a = &things.Area{}
 	}
 	a.UUID = item.UUID()
+	if item.P.IX != nil {
+		a.Index = *item.P.IX
+	}
 
 	if item.P.Title != nil {
 		a.Title = *item.P.Title
@@ -185,7 +95,7 @@ func (s *State) updateTag(item things.TagActionItem) *things.Tag {
 	}
 	if item.P.ParentTagIDs != nil {
 		var ids = *item.P.ParentTagIDs
-		t.ParentTagIDs = ids
+		t.ParentTagIDs = cloudid.IDs(ids)
 	}
 
 	return t
@@ -194,82 +104,55 @@ func (s *State) updateTag(item things.TagActionItem) *things.Tag {
 // Update applies all items to update the aggregated state
 func (s *State) Update(items ...things.Item) error {
 	for _, rawItem := range items {
+		id := cloudid.Canonical(rawItem.UUID)
+		rawItem.UUID = id
+		deleted := rawItem.Action == things.ItemActionDeleted
+		if !deleted && rawItem.Action != things.ItemActionCreated && rawItem.Action != things.ItemActionModified {
+			continue
+		}
 		switch rawItem.Kind {
-		case things.ItemKindTask, things.ItemKindTask4, things.ItemKindTask3, things.ItemKindTaskPlain:
-			item := things.TaskActionItem{Item: rawItem}
-			if err := json.Unmarshal(rawItem.P, &item.P); err != nil {
-				continue // Skip items that can't be parsed
+		case things.ItemKindTask7, things.ItemKindTask, things.ItemKindTask5, things.ItemKindTask4, things.ItemKindTask3, things.ItemKindTask2, things.ItemKindTaskPlain:
+			if deleted {
+				delete(s.Tasks, id)
+				continue
 			}
-
-			switch item.Action {
-			case things.ItemActionCreated:
-				fallthrough
-			case things.ItemActionModified:
-				s.Tasks[item.UUID()] = s.updateTask(item)
-			case things.ItemActionDeleted:
-				delete(s.Tasks, item.UUID())
-			default:
-				// Unsupported action: skip
+			t, err := tasks.Apply(s.Tasks[id], rawItem)
+			if err != nil {
+				return fmt.Errorf("decode %s at index %d: %w", rawItem.Kind, rawItem.ServerIndex, err)
 			}
-
+			s.Tasks[id] = t
+		case "Settings", "Settings2", things.ItemKindSettings, "Settings4", "Settings5":
+			var prefs things.Setting
+			if json.Unmarshal(rawItem.P, &prefs) == nil && prefs.GroupTodayByParent != nil {
+				s.GroupTodayByParent = *prefs.GroupTodayByParent
+			}
 		case things.ItemKindChecklistItem, things.ItemKindChecklistItem2, things.ItemKindChecklistItem3:
 			item := things.CheckListActionItem{Item: rawItem}
-			if err := json.Unmarshal(rawItem.P, &item.P); err != nil {
-				continue // Skip unparseable items
+			if deleted {
+				delete(s.CheckListItems, id)
+			} else if json.Unmarshal(rawItem.P, &item.P) == nil {
+				s.CheckListItems[id] = s.updateCheckListItem(item)
 			}
-
-			switch item.Action {
-			case things.ItemActionCreated:
-				fallthrough
-			case things.ItemActionModified:
-				s.CheckListItems[item.UUID()] = s.updateCheckListItem(item)
-			case things.ItemActionDeleted:
-				delete(s.CheckListItems, item.UUID())
-			default:
-				// Unsupported action: skip
-			}
-
 		case things.ItemKindArea, things.ItemKindArea3, things.ItemKindAreaPlain:
 			item := things.AreaActionItem{Item: rawItem}
-			if err := json.Unmarshal(rawItem.P, &item.P); err != nil {
-				continue // Skip unparseable items
+			if deleted {
+				delete(s.Areas, id)
+			} else if json.Unmarshal(rawItem.P, &item.P) == nil {
+				s.Areas[id] = s.updateArea(item)
 			}
-
-			switch item.Action {
-			case things.ItemActionCreated:
-				fallthrough
-			case things.ItemActionModified:
-				s.Areas[item.UUID()] = s.updateArea(item)
-
-			case things.ItemActionDeleted:
-				delete(s.Areas, item.UUID())
-			default:
-				// Unsupported action: skip
-			}
-
-		case things.ItemKindTag, things.ItemKindTag4, things.ItemKindTagPlain:
+		case things.ItemKindTag, things.ItemKindTag4, things.ItemKindTag2, things.ItemKindTagPlain:
 			item := things.TagActionItem{Item: rawItem}
-			if err := json.Unmarshal(rawItem.P, &item.P); err != nil {
-				continue // Skip unparseable items
+			if deleted {
+				delete(s.Tags, id)
+			} else if json.Unmarshal(rawItem.P, &item.P) == nil {
+				s.Tags[id] = s.updateTag(item)
 			}
-
-			switch item.Action {
-			case things.ItemActionCreated:
-				fallthrough
-			case things.ItemActionModified:
-				s.Tags[item.UUID()] = s.updateTag(item)
-			case things.ItemActionDeleted:
-				delete(s.Tags, item.UUID())
-			default:
-				// Unsupported action: skip
-			}
-
 		case things.ItemKindTombstone:
 			item := things.TombstoneActionItem{Item: rawItem}
 			if err := json.Unmarshal(rawItem.P, &item.P); err != nil {
-				continue
+				return fmt.Errorf("decode tombstone at index %d: %w", rawItem.ServerIndex, err)
 			}
-			oid := item.P.DeletedObjectID
+			oid := cloudid.Canonical(item.P.DeletedObjectID)
 			delete(s.Tasks, oid)
 			delete(s.Areas, oid)
 			delete(s.Tags, oid)

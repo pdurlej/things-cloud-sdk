@@ -25,14 +25,13 @@ type TaskSchedule int
 const (
 	// TaskScheduleInbox indicates unprocessed tasks in the Inbox (st=0)
 	TaskScheduleInbox TaskSchedule = 0
-	// TaskScheduleAnytime indicates started tasks; displayed in Today when sr/tir
-	// are set to today's date, or in Anytime when sr/tir are null (st=1)
+	// TaskScheduleAnytime indicates started tasks; Today includes prior start dates.
 	TaskScheduleAnytime TaskSchedule = 1
 	// TaskScheduleSomeday indicates deferred tasks; displayed in Upcoming when
-	// sr/tir have a future date, or in Someday when sr/tir are null (st=2)
+	// sr has a future date, or in Someday when sr is null (st=2)
 	TaskScheduleSomeday TaskSchedule = 2
 
-	// TaskScheduleToday is deprecated: use TaskScheduleAnytime with sr/tir dates.
+	// TaskScheduleToday is deprecated: use TaskScheduleAnytime with a start date.
 	// The "st" field value 0 actually means Inbox, not Today.
 	// Kept for backward compatibility.
 	TaskScheduleToday = TaskScheduleInbox
@@ -60,8 +59,11 @@ var (
 	ItemKindChecklistItem3 ItemKind = "ChecklistItem3"
 	// ItemKindTask identifies a Task or Subtask
 	ItemKindTask      ItemKind = "Task6"
+	ItemKindTask7     ItemKind = "Task7"
+	ItemKindTask5     ItemKind = "Task5"
 	ItemKindTask4     ItemKind = "Task4"
 	ItemKindTask3     ItemKind = "Task3"
+	ItemKindTask2     ItemKind = "Task2"
 	ItemKindTaskPlain ItemKind = "Task"
 	// ItemKindArea identifies an Area
 	ItemKindArea      ItemKind = "Area2"
@@ -71,6 +73,7 @@ var (
 	ItemKindSettings ItemKind = "Settings3"
 	// ItemKindTag identifies a Tag
 	ItemKindTag       ItemKind = "Tag3"
+	ItemKindTag2      ItemKind = "Tag2"
 	ItemKindTag4      ItemKind = "Tag4"
 	ItemKindTagPlain  ItemKind = "Tag"
 	ItemKindTombstone ItemKind = "Tombstone2"
@@ -180,28 +183,30 @@ const (
 // 33|nextInstanceStartDate|REAL|0||0
 // 34|dueDateSuppressionDate|REAL|0||0
 type Task struct {
-	UUID             string
-	CreationDate     time.Time
-	ModificationDate *time.Time
-	Status           TaskStatus
-	Title            string
-	Note             string
-	ScheduledDate    *time.Time
-	CompletionDate   *time.Time
-	DeadlineDate     *time.Time
-	Index            int
-	AreaIDs          []string
-	ParentTaskIDs    []string
-	ActionGroupIDs   []string
-	InTrash          bool
-	Schedule         TaskSchedule
-	Type             TaskType
-	TodayIndex       int
-	DueOrder         int
-	AlarmTimeOffset  *int
-	TagIDs           []string
-	RecurrenceIDs    []string
-	DelegateIDs      []string
+	UUID                    string
+	CreationDate            time.Time
+	ModificationDate        *time.Time
+	Status                  TaskStatus
+	Title                   string
+	Note                    string
+	ScheduledDate           *time.Time
+	CompletionDate          *time.Time
+	DeadlineDate            *time.Time
+	Index                   int
+	AreaIDs                 []string
+	ParentTaskIDs           []string
+	ActionGroupIDs          []string
+	InTrash                 bool
+	Schedule                TaskSchedule
+	Type                    TaskType
+	TodayIndex              int
+	TodayIndexReferenceDate *time.Time `json:"TodayIndexReferenceDate,omitempty"`
+	StartBucket             int        `json:"StartBucket,omitempty"`
+	DueOrder                int
+	AlarmTimeOffset         *int
+	TagIDs                  []string
+	RecurrenceIDs           []string
+	DelegateIDs             []string
 }
 
 // TaskActionItemPayload describes the payload for modifying Tasks, and also Projects,
@@ -213,7 +218,7 @@ type TaskActionItemPayload struct {
 	ScheduledDate             *Timestamp             `json:"sr,omitempty"`
 	CompletionDate            *Timestamp             `json:"sp,omitempty"`
 	DeadlineDate              *Timestamp             `json:"dd,omitempty"`  //
-	TaskIR                    *Timestamp             `json:"tir,omitempty"` // hm, not sure what tir stands for
+	TaskIR                    *Timestamp             `json:"tir,omitempty"` // Today index reference date
 	Status                    *TaskStatus            `json:"ss,omitempty"`
 	Type                      *TaskType              `json:"tp,omitempty"`
 	Title                     *string                `json:"tt,omitempty"`
@@ -323,7 +328,9 @@ func (t TagActionItem) UUID() string {
 // 1|logInterval|INTEGER|0||0
 // 2|manualLogDate|REAL|0||0
 // 3|groupTodayByParent|INTEGER|0||0
-type Setting struct{}
+type Setting struct {
+	GroupTodayByParent *bool `json:"grpt,omitempty"`
+}
 
 // Area describes an Area inside things. An Area is a container for tasks
 // 0|uuid|TEXT|0||1
@@ -331,6 +338,7 @@ type Setting struct{}
 // 2|visible|INTEGER|0||0
 // 3|index|INTEGER|0||0
 type Area struct {
+	Index int
 	UUID  string
 	Title string
 	Tags  []*Tag
